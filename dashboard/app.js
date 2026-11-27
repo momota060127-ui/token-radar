@@ -28,8 +28,12 @@
   function dateLabel(iso) {
     var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
     if (!m) return iso;
+    var y = parseInt(m[1], 10), mo = parseInt(m[2], 10), d = parseInt(m[3], 10);
+    if (mo < 1 || mo > 12) return iso;
+    var days = [31, (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0 ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if (d < 1 || d > days[mo - 1]) return iso;
     var names = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    return parseInt(m[3], 10) + ' ' + names[parseInt(m[2], 10) - 1] + ' ' + m[1];
+    return d + ' ' + names[mo - 1] + ' ' + m[1];
   }
   function four(n) { return n.toFixed(4); }
   function chainText(r, max) {
@@ -49,27 +53,31 @@
     var top = Math.log(1 + M.maturity_cap_days / M.maturity_scale_days);
     return M.maturity_floor + (M.maturity_range * Math.log(1 + t / M.maturity_scale_days)) / top;
   }
-  var calByCategory = {};
-  D.calibration.forEach(function (c) { calByCategory[c.category] = c; });
+  // The one category key, shared by the model, the filters, the controls, the calibration table and the detail view.
+  function catKey(category) { return typeof category === 'string' && category.trim() !== '' ? category.trim() : 'Uncategorized'; }
+  var calByCategory = new Map();
+  D.calibration.forEach(function (c) { calByCategory.set(catKey(c.category), c); });
   function baseOf(category) {
     var g = clampMultiple(D.global_median);
-    var c = calByCategory[category || 'Uncategorized'];
+    var c = calByCategory.get(catKey(category));
     if (!c || c.n === 0 || c.median === null) return g;
     var k = M.prior_strength;
     return Math.pow(clampMultiple(c.median), c.n / (c.n + k)) * Math.pow(g, k / (c.n + k));
   }
   function impliedOf(r) {
-    return Math.max(1, Math.floor(r.tvl_usd * baseOf(r.category) * growthOf(r.change_7d) * maturityOf(r.age_days) + 0.5));
+    return Math.max(1, Math.round(r.tvl_usd * baseOf(r.category) * growthOf(r.change_7d) * maturityOf(r.age_days)));
   }
   function anchor(r) {
-    if (r.peer_n === 0) return 'no category peers \u00b7 global fallback';
-    if (r.peer_n === 1) return '1 category peer \u00b7 global fallback';
-    return r.peer_n + ' category peers \u00b7 blended with the global median';
+    var k = M.prior_strength, n = r.peer_n;
+    if (n === 0) return S.peers === 0 ? 'no category peers \u00b7 the fixed prior ' + D.global_median + ' (there are no global peers)' : 'no category peers \u00b7 global median';
+    return n + (n === 1 ? ' category peer' : ' category peers') + ', blended ' + n + '/' + (n + k) + ' category, ' + k + '/' + (n + k) + ' global';
   }
-  var mismatches = D.rows.filter(function (r) { return impliedOf(r) !== r.implied_value_usd; });
+  function globalName() { return S.peers === 0 ? 'the fixed prior ' + D.global_median.toFixed(4) : 'the global median ' + D.global_median.toFixed(4); }
+  // Self-check: each row is recomputed from the calibration exported in data.js and compared with the exported row value.
+  var mismatchRows = D.rows.filter(function (r) { return impliedOf(r) !== r.implied_value_usd; });
+  var mismatches = mismatchRows;
   var livePeers = D.live.filter(function (r) { return r.mcap_usd !== null && r.tvl_usd > 0; }).length;
-  var watchSet = {};
-  D.watchlist.forEach(function (s) { watchSet[s] = true; });
+  var watchSet = new Set(D.watchlist);
   var sourceName = String(D.source).split(' ')[0];
 
   // ---- small DOM helper -----------------------------------------------------------------------------------
@@ -120,11 +128,11 @@
   function visibleRows() {
     var q = state.q.trim().toLowerCase();
     return D.rows.filter(function (r) {
-      if (state.watch && !watchSet[r.slug]) return false;
-      if (state.category !== 'all' && (r.category || 'Uncategorized') !== state.category) return false;
+      if (state.watch && !watchSet.has(r.slug)) return false;
+      if (state.category !== 'all' && catKey(r.category) !== state.category) return false;
       if (state.chains.length && !state.chains.some(function (c) { return (r.chains || []).indexOf(c) >= 0; })) return false;
       if (!q) return true;
-      return [r.name, r.slug, r.category, (r.chains || []).join(' ')].join(' ').toLowerCase().indexOf(q) >= 0;
+      return [r.name, r.slug, catKey(r.category), (r.chains || []).join(' ')].join(' ').toLowerCase().indexOf(q) >= 0;
     });
   }
   function keyOf(r, key) {
@@ -144,9 +152,9 @@
     });
   }
   function chainCounts() {
-    var counts = {};
-    D.rows.forEach(function (r) { (r.chains || []).forEach(function (c) { counts[c] = (counts[c] || 0) + 1; }); });
-    return Object.keys(counts).sort(function (a, b) { return counts[b] - counts[a] || (a < b ? -1 : 1); }).map(function (c) { return { chain: c, n: counts[c] }; });
+    var counts = new Map();
+    D.rows.forEach(function (r) { new Set(r.chains || []).forEach(function (c) { counts.set(c, (counts.get(c) || 0) + 1); }); });
+    return Array.from(counts.keys()).sort(function (a, b) { return counts.get(b) - counts.get(a) || (a < b ? -1 : 1); }).map(function (c) { return { chain: c, n: counts.get(c) }; });
   }
   var allChains = chainCounts();
   var topChains = allChains.slice(0, 10);
@@ -167,7 +175,7 @@
       el('div', null,
         el('h1', { text: 'Pre-token protocols, ranked by estimated token market cap' }),
         el('p', { class: 'headline', text: line }),
-        el('p', { text: S.outside_watchlist + ' of the ' + S.candidates + ' rows sit outside the official watchlist (' + S.below_floor + ' below the $' + Math.round(D.floor_usd / 1e6) + 'M floor, ' + S.above_floor_extra + ' above it). Every figure is a model estimate from the snapshot, not a price.' })
+        el('p', { text: S.outside_watchlist + ' of the ' + S.candidates + ' rows sit outside the official watchlist (' + S.below_floor + ' below the $' + Math.round(D.floor_usd / 1e6) + 'M floor, ' + S.above_floor_extra + ' at or above it). The estimated market cap is a model estimate, not a price; TVL and the counts are snapshot facts.' })
       ),
       el('div', { class: 'facts' },
         fact('Rows on the board', S.candidates),
@@ -180,7 +188,7 @@
   }
 
   function controls() {
-    var cats = Array.from(new Set(D.rows.map(function (r) { return r.category || 'Uncategorized'; }))).sort();
+    var cats = Array.from(new Set(D.rows.map(function (r) { return catKey(r.category); }))).sort();
     var search = el('input', { type: 'search', id: 'q', placeholder: 'Search name, category or chain', value: state.q, 'aria-label': 'Search the board' });
     search.addEventListener('input', function () { state.q = search.value; writeHash(); render(true); });
     var select = el('select', { id: 'category', 'aria-label': 'Filter by category' },
@@ -253,8 +261,8 @@
         el('td', null, el('span', { class: r.rank <= 3 ? 'badge top' : 'badge', text: String(r.rank) })),
         el('td', null, el('div', { class: 'name' },
           el('b', { text: r.name }),
-          el('span', { class: 'sub', text: (r.category || 'Uncategorized') + ' on ' + chainText(r, 2) }),
-          watchSet[r.slug] ? el('span', { class: 'tag', text: 'official watchlist' }) : el('span', { class: 'tag out', text: 'outside the official watchlist' }))),
+          el('span', { class: 'sub', text: catKey(r.category) + ' on ' + chainText(r, 2) }),
+          watchSet.has(r.slug) ? el('span', { class: 'tag', text: 'official watchlist' }) : el('span', { class: 'tag out', text: 'outside the official watchlist' }))),
         el('td', null, el('div', { class: 'implied' },
           el('div', { class: 'bar muted-bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(2, Math.round(r.tvl_usd / maxTvl * 100)) + '%' })),
           el('span', { class: 'num', text: usd(r.tvl_usd) }))),
@@ -274,7 +282,7 @@
   function liveTable() {
     var q = state.q.trim().toLowerCase();
     var list = D.live.filter(function (r) {
-      return !q || [r.name, r.slug, r.symbol, r.category, (r.chains || []).join(' ')].join(' ').toLowerCase().indexOf(q) >= 0;
+      return !q || [r.name, r.slug, r.symbol, catKey(r.category), (r.chains || []).join(' ')].join(' ').toLowerCase().indexOf(q) >= 0;
     });
     function lk(r) {
       if (state.liveSort === 'tvl') return r.tvl_usd;
@@ -293,7 +301,7 @@
     var tbody = el('tbody');
     list.forEach(function (r) {
       tbody.appendChild(el('tr', null,
-        el('td', null, el('div', { class: 'name' }, el('b', { text: r.name }), el('span', { class: 'sub', text: (r.category || 'Uncategorized') + ' on ' + chainText(r, 2) }))),
+        el('td', null, el('div', { class: 'name' }, el('b', { text: r.name }), el('span', { class: 'sub', text: catKey(r.category) + ' on ' + chainText(r, 2) }))),
         el('td', { class: 'num', text: r.symbol || 'n/a' }),
         el('td', { class: 'num', text: usd(r.tvl_usd) }),
         el('td', { class: 'num', text: r.mcap_usd === null ? 'not recorded' : usd(r.mcap_usd) }),
@@ -301,7 +309,7 @@
         el('td', null, el('span', { class: 'status', text: r.peer ? 'valuation peer' : 'no usable ratio' }))));
     });
     return el('div', null,
-      el('p', { class: 'note', text: 'All ' + D.live.length + ' protocols with a recorded token, shown with their recorded market cap. Only ' + livePeers + ' of them (token, market cap and TVL above zero) are the valuation peers behind the model; the page counts ' + livePeers + ' and the model reports ' + S.peers + (livePeers === S.peers ? ': they agree.' : ': they DISAGREE, so the data is stale.') }),
+      el('p', { class: 'note', text: 'All ' + D.live.length + ' protocols with a recorded token, shown with their recorded market cap. Only ' + livePeers + ' of them (token, market cap and TVL above zero) are the valuation peers behind the model; the page counts ' + livePeers + ' from the exported live rows and the exported summary reports ' + S.peers + (livePeers === S.peers ? ': they agree.' : ': they DISAGREE (difference ' + (livePeers - S.peers) + '). That is an internal inconsistency in the exported values, not proof that the data is out of date.') }),
       el('div', { class: 'panel' }, el('div', { class: 'table-wrap' }, el('table', null,
         el('caption', { class: 'sub', text: 'Recorded market cap: a market fact, never mixed into the pre-token ranking.' }),
         el('thead', null, el('tr', null, lh('name', 'Protocol'), el('th', { scope: 'col', text: 'Symbol' }), lh('tvl', 'TVL'), lh('mcap', 'Recorded market cap'), lh('ratio', 'Mcap / TVL'), el('th', { scope: 'col', text: 'Role' }))),
@@ -309,22 +317,27 @@
   }
 
   function modelPanel() {
-    var rows = D.calibration.slice().sort(function (a, b) { return b.n - a.n || (a.category < b.category ? -1 : 1); });
+    var rows = D.calibration.slice().sort(function (a, b) { return b.n - a.n || (catKey(a.category) < catKey(b.category) ? -1 : 1); });
     var tb = el('tbody');
     rows.forEach(function (c) {
-      tb.appendChild(el('tr', null, el('td', { text: c.category }), el('td', { class: 'num', text: String(c.n) }),
+      tb.appendChild(el('tr', null, el('td', { text: catKey(c.category) }), el('td', { class: 'num', text: String(c.n) }),
         el('td', { class: 'num', text: c.median === null ? 'none' : c.median.toFixed(4) }), el('td', { class: 'num', text: four(c.applied) })));
     });
+    var mm = mismatchRows.slice(0, 3).map(function (r) { var v = impliedOf(r); return r.slug + ': page ' + usdFull(v) + ', exported ' + usdFull(r.implied_value_usd) + ', difference ' + usdFull(Math.abs(v - r.implied_value_usd)); });
+    var selfCheck = 'Self-check: this page recomputes each row from the calibration data exported in data.js and compares the result with the exported row value; it does not read board.json. It recomputed all ' + D.rows.length + ' rows and found ' + mismatches.length + ' mismatches' + (mm.length ? ' (' + mm.join('; ') + ').' : '.');
     return el('section', { class: 'panel model' },
       el('h2', { text: 'How the estimate is computed' }),
-      el('p', { class: 'sub', text: 'One function scores every row from the snapshot figures. No protocol name is special-cased and no row is hand-picked. board.json and this page use the same formulas; the page recomputes all ' + D.rows.length + ' rows and finds ' + mismatches.length + ' mismatches.' }),
+      el('p', { class: 'sub', text: 'One function scores every row from the snapshot figures. The valuation formula never special-cases a protocol name and no row is hand-picked. ' + selfCheck }),
       el('div', { class: 'formula', text: 'estimate = round( TVL x base x growth x maturity ), minimum $1, one rounding at the end' }),
-      el('div', { class: 'formula', text: 'base = m^(n/(n+' + M.prior_strength + ')) x G^(' + M.prior_strength + '/(n+' + M.prior_strength + ')); m = category median market cap / TVL, G = global median ' + D.global_median.toFixed(4) + ', both clamped to [' + M.multiple_floor + ', ' + M.multiple_cap + ']; n = 0 gives G' }),
+      el('div', { class: 'formula', text: 'base = m^(n/(n+' + M.prior_strength + ')) x G^(' + M.prior_strength + '/(n+' + M.prior_strength + ')); m = category median market cap / TVL, G = ' + globalName() + ', both clamped to [' + M.multiple_floor + ', ' + M.multiple_cap + ']; n = 0 gives G' }),
       el('div', { class: 'formula', text: 'growth = 1 + ' + M.growth_weight + ' x g / (' + M.growth_scale + ' + |g|), g = 7-day change in points, unknown = 0 (neutral)' }),
       el('div', { class: 'formula', text: 'maturity = ' + M.maturity_floor + ' + ' + M.maturity_range + ' x ln(1 + t/' + M.maturity_scale_days + ') / ln(1 + ' + M.maturity_cap_days + '/' + M.maturity_scale_days + '), t = days since DefiLlama listing clamped to [0, ' + M.maturity_cap_days + '], unknown = ' + M.unknown_age_days }),
-      el('p', { class: 'sub', text: 'Youth is a real discount: a 30-day-old protocol at the 99th-percentile growth still scores below a median-aged flat one, and only a genuine breakout can overcome it. Peers are the ' + S.peers + ' protocols with a recorded token, a recorded market cap and TVL above zero, including categories the board does not rank.' }),
-      el('p', { class: 'sub', text: 'Rankable means no CoinGecko id and no symbol, not a bridge, liquid staking or restaking, restaked BTC or CEX category, no wrapped/staked/staking word, no exchange-name prefix and no version suffix. The house used a parent-protocol field the snapshot omits, so this page can describe its exclusions but cannot certify that every extra candidate is independent.' }),
+      el('p', { class: 'sub', text: 'What the formula bounds: the growth multiplier is capped at ' + (1 + M.growth_weight).toFixed(1) + ' and floored at ' + (1 - M.growth_weight).toFixed(1) + '; the maturity multiplier is about ' + maturityOf(30).toFixed(2) + ' at 30 days and rises to 1 at ' + M.maturity_cap_days + ' days. Youth is a real discount, and it is bounded by this formula.' }),
+      el('p', { class: 'sub', text: 'Peers are the ' + S.peers + ' protocols with a recorded token, a recorded market cap and TVL above zero, including categories the board does not rank. Zero and negative market caps stay in the peer set: ' + S.peers_zero_mcap + ' peers record a zero market cap and ' + S.peers_negative_mcap + ' a negative one, and their ratios enter the medians before the clamp.' }),
+      el('p', { class: 'sub', text: 'Rankable means no CoinGecko id and no symbol, not a bridge, liquid staking or restaking, restaked BTC or CEX category, no wrapped/staked/staking word, no exchange-name prefix and no version suffix. The input carries no field that can verify whether extra candidates are independent, so this page can describe its exclusions but cannot certify that every extra candidate is independent.' }),
+      el('p', { class: 'sub', text: 'Counts computed when the board was built: ' + S.categories_one_peer + ' categories have exactly 1 peer; ' + S.categories_zero_peers + ' board categories have no peers and use ' + (S.peers === 0 ? 'the fixed prior' : 'the global median') + '; ' + S.categories_clamped + ' categories have a median clamped to the [' + M.multiple_floor + ', ' + M.multiple_cap + '] bounds; ' + S.rows_unknown_age + ' rows have an unknown age (modelled at ' + M.unknown_age_days + ' days; a missing, unreadable or future listing date counts as unknown); ' + S.rows_age_capped + ' rows have an age topped at ' + M.maturity_cap_days + ' days; ' + S.rows_tied_implied + ' rows share an implied value with another row (ties break by slug).' }),
       el('h3', { class: 'gap', text: 'Calibration table' }),
+      el('p', { class: 'sub', text: 'Medians use the upper median: with an even number of samples the larger of the two middle values is taken.' }),
       el('div', { class: 'table-wrap short' }, el('table', null,
         el('thead', null, el('tr', null, el('th', { text: 'Category' }), el('th', { text: 'Peers n' }), el('th', { text: 'Median mcap/TVL' }), el('th', { text: 'Applied multiple' }))), tb)));
   }
@@ -348,8 +361,8 @@
       el('div', null,
         el('span', { class: 'brand-name', text: 'Rank ' + r.rank + ' of ' + D.rows.length }),
         el('h2', { id: 'detail-title', text: r.name }),
-        el('p', { class: 'sub', text: (r.category || 'Uncategorized') + ' on ' + chainText(r) }),
-        el('p', { class: 'sub', text: watchSet[r.slug] ? 'On the official watchlist' : 'Outside the official watchlist' })),
+        el('p', { class: 'sub', text: catKey(r.category) + ' on ' + chainText(r) }),
+        el('p', { class: 'sub', text: watchSet.has(r.slug) ? 'On the official watchlist' : 'Outside the official watchlist' })),
       el('button', { class: 'close', type: 'button', 'aria-label': 'Close details', text: 'Close', onclick: function () { dialog.close(); } })));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Estimated token market cap (USD)' }),
@@ -360,10 +373,10 @@
         line('Growth factor', four(g), isNum(r.change_7d) ? pct(r.change_7d) + ' over 7 days' : '7-day change unavailable \u00b7 neutral multiplier'),
         line('Maturity factor', four(m), isNum(r.age_days) ? 'Days since DefiLlama listing: ' + r.age_days : 'Unknown \u00b7 modeled at ' + M.unknown_age_days + ' days')),
       el('p', { class: 'sub', text: usdFull(r.tvl_usd) + ' x ' + four(b) + ' x ' + four(g) + ' x ' + four(m) + ' \u2248 ' + usdFull(recomputed) + ' (factors shown to 4 decimals; the result is computed at full precision, so multiplying the rounded figures can differ slightly). ' +
-        (recomputed === r.implied_value_usd ? 'The page recomputes the same number board.json carries.' : 'The page computes ' + usdFull(recomputed) + ', which differs from board.json: the data is stale.') + ' An estimate, not a price.' })));
+        (recomputed === r.implied_value_usd ? 'The page recomputes this row from the calibration data exported in data.js and gets the same value as the exported row.' : 'The exported values disagree: the page computes ' + usdFull(recomputed) + ' from the exported calibration, the exported row value is ' + usdFull(r.implied_value_usd) + ' (difference ' + usdFull(Math.abs(recomputed - r.implied_value_usd)) + ').') + ' An estimate, not a price.' })));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),
-      el('p', { class: 'sub', text: 'Exactly the steps board.json carries. Costs are planning estimates: use your wallet quote before signing.' }),
+      el('p', { class: 'sub', text: 'Exactly the steps exported with this row in data.js. Costs are planning estimates: use your wallet quote before signing.' }),
       el('ol', { class: 'steps' }, r.farm_steps.map(function (s) {
         var at = s.lastIndexOf(' Cost: ');
         return el('li', null, el('b', { text: at >= 0 ? s.slice(0, at) : s }), at >= 0 ? el('span', { class: 'cost', text: s.slice(at + 1) }) : null);
