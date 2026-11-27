@@ -34,15 +34,43 @@ function arg(name: string, fallback: string): string {
   return withEquals === undefined ? fallback : withEquals.slice(name.length + 3);
 }
 
-const inputArg = arg('input', '/input');
-const inputFile = inputArg.endsWith('.json') ? inputArg : join(inputArg, 'snapshot.json');
-if (!existsSync(inputFile)) {
-  process.stderr.write(`token radar: no snapshot at ${inputFile}: pass --input <snapshot.json|directory> or mount the sealed /input\n`);
-  process.exit(2);
+/** Print one refusal line and leave with the given exit code. */
+function bail(code: number, message: string): never {
+  process.stderr.write(`token radar: ${message}\n`);
+  process.exit(code);
 }
+
+/** Resolve --input to a snapshot file, failing fast and plainly when it cannot be read. */
+function resolveInput(): string {
+  const flagGiven = process.argv.some((a) => a === '--input' || a.startsWith('--input='));
+  const raw = arg('input', '/input');
+  if (flagGiven && raw.trim() === '') bail(2, '--input is empty: pass --input <snapshot.json|directory>');
+  const target = raw.endsWith('.json') ? raw : join(raw, 'snapshot.json');
+  if (!existsSync(target)) bail(2, `--input points at ${target}, which does not exist: pass --input <snapshot.json|directory> or mount the sealed /input`);
+  if (!statSync(target).isFile()) bail(2, `--input ${target} is not a regular file`);
+  return target;
+}
+
+/** Read the snapshot text and check it is JSON of the minimal shape before the model sees it. */
+function loadSnapshotText(file: string): string {
+  const text = readFileSync(file, 'utf8');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    bail(2, `${file} is not valid JSON: ${(err as Error).message}`);
+  }
+  const shape = parsed as { protocols?: unknown; watchlist?: unknown } | null;
+  if (shape === null || typeof shape !== 'object' || Array.isArray(shape)) bail(2, `${file} must hold a JSON object`);
+  if (!Array.isArray(shape.protocols) || shape.protocols.length === 0) bail(2, `${file}: "protocols" must be a non-empty array`);
+  if (!Array.isArray(shape.watchlist) || shape.watchlist.some((s) => typeof s !== 'string')) bail(2, `${file}: "watchlist" must be an array of slugs`);
+  return text;
+}
+
+const inputFile = resolveInput();
 const out = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
-const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
+const snapshot = parseSnapshot(loadSnapshotText(inputFile));
 const { board, radar } = buildRadar(snapshot);
 const issue = boardIssue(board, snapshot);
 if (issue !== null) {
@@ -50,9 +78,39 @@ if (issue !== null) {
   process.exit(1);
 }
 
-mkdirSync(out, { recursive: true });
-writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
-writeFileSync(join(out, 'data.js'), dataScript(radar));
+/** Structural invariants of the finished board, checked a second time behind boardIssue. Returns every violation found. */
+function integrityFaults(rows: typeof board, watch: string[]): string[] {
+  const faults: string[] = [];
+  const total = rows.length;
+  rows.forEach((row, idx) => {
+    if (row.rank !== idx + 1) faults.push(`position ${idx + 1} carries rank ${row.rank}, expected ${idx + 1}`);
+    if (idx > 0 && row.implied_value_usd > rows[idx - 1]!.implied_value_usd) faults.push(`implied value rises at position ${idx + 1}`);
+    const stepCount = row.farm_steps.length;
+    if (stepCount < 3 || stepCount > 12) faults.push(`${row.slug}: ${stepCount} farm steps, allowed 3 to 12`);
+    row.farm_steps.forEach((text, n) => {
+      if (text.length < 20 || text.length > 600) faults.push(`${row.slug}: farm step ${n + 1} is ${text.length} characters, allowed 20 to 600`);
+    });
+  });
+  const present = new Set(rows.map((r) => r.slug));
+  if (present.size !== total) faults.push(`${total - present.size} duplicate slug(s) on the board`);
+  const covered = new Set(watch.filter((s) => present.has(s))).size;
+  const wanted = new Set(watch).size;
+  if (covered !== wanted) faults.push(`watchlist coverage is ${covered} of ${wanted}`);
+  return faults;
+}
+
+const faults = integrityFaults(board, snapshot.watchlist);
+if (faults.length > 0) {
+  bail(1, `integrity check failed with ${faults.length} violation(s): ${faults.slice(0, 5).join('; ')}`);
+}
+
+/** Write board.json and data.js, the two files built from the scored board. */
+function writeBoard(dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
+  writeFileSync(join(dir, 'data.js'), dataScript(radar));
+}
+writeBoard(out);
 
 /** Copy one directory's regular files into `to`, skipping names that start with a dot. */
 function copyFiles(from: string, to: string): string[] {
@@ -69,22 +127,36 @@ function copyFiles(from: string, to: string): string[] {
   return copied;
 }
 
-copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
-const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
-if (shots.length < 3) {
-  process.stderr.write(`token radar: screenshots/ holds ${shots.length} image${shots.length === 1 ? '' : 's'}: hand in 3, the board, a detail view and a filtered view\n`);
-  process.exit(1);
-}
-for (const name of shots) {
-  if (!IMAGE_NAME.test(name)) {
-    process.stderr.write(`token radar: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters\n`);
-    process.exit(1);
-  }
+/** Copy dashboard/ and screenshots/ next to the board; refuse a screenshot set the gate would not take. */
+function writeDashboard(dir: string): string[] {
+  copyFiles(join(here, 'dashboard'), join(dir, 'dashboard'));
+  const images = copyFiles(join(here, 'screenshots'), join(dir, 'screenshots'));
+  if (images.length < 3) bail(1, `screenshots/ holds ${images.length} image${images.length === 1 ? '' : 's'}: hand in 3, the board, a detail view and a filtered view`);
+  const badName = images.find((n) => !IMAGE_NAME.test(n));
+  if (badName !== undefined) bail(1, `screenshots/${badName}: a name is letters, digits and . _ -, 1 to 128 characters`);
+  return images;
 }
 
-// The dossier is written last: the scorer rebuilds it from this /output and compares bytes.
-writeFileSync(join(out, 'dossier.json'), buildDossier(out, { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } }));
+/** Build dossier.json from what is already in `dir`; returns its size in bytes. */
+function writeDossier(dir: string): number {
+  const caps = { text_max_bytes: TEXT_MAX_BYTES, screenshots: SCREENSHOT_CAPS, dashboard: { max_files: 400, max_bytes: 4_194_304 } };
+  const body = buildDossier(dir, caps);
+  writeFileSync(join(dir, 'dossier.json'), body);
+  return Buffer.byteLength(body);
+}
 
+const shots = writeDashboard(out);
+// The dossier goes last: the scorer rebuilds it from this directory and compares bytes.
+const dossierBytes = writeDossier(out);
+
+const summary = {
+  protocols: snapshot.protocols.length,
+  watchlist: snapshot.watchlist.length,
+  rows: board.length,
+  top5: board.slice(0, 5).map((r) => ({ slug: r.slug, implied_value_usd: r.implied_value_usd })),
+  dossier_bytes: dossierBytes,
+};
+process.stdout.write(`${JSON.stringify(summary)}\n`);
 process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
